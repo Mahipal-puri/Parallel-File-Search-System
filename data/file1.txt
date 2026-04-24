@@ -1,0 +1,4 @@
+Distributed systems provide scalable processing.
+MapReduce and Hadoop are used for big data jobs.
+NFS and DFS both allow shared file access.
+Hadoop clusters can process huge datasets.

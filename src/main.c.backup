@@ -1,0 +1,532 @@
+/*
+ * ============================================================================
+ * PARALLEL FILE SEARCH SYSTEM - DFS/NFS Demonstration
+ * ============================================================================
+ * 
+ * This program simulates a Distributed File System (DFS) concept by:
+ * 1. Storing multiple files in a shared folder (like HDFS blocks)
+ * 2. Using OpenMP threads as parallel worker nodes
+ * 3. Each thread searches assigned files for a keyword
+ * 4. Combining results from all workers (result aggregation)
+ *
+ * DFS Components Simulated:
+ *   - File Distribution: data/ folder acts as distributed storage
+ *   - Worker Nodes: OpenMP threads act as worker nodes
+ *   - Parallel Search: Each thread searches its assigned files
+ *   - Result Merge: Final report merges all thread results
+ * ============================================================================
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <omp.h>          // OpenMP library for parallel programming
+
+// Platform-specific includes (Windows vs Linux/Mac)
+#ifdef _WIN32
+#include <windows.h>
+#define PATH_SEP "\\"
+#define strdup _strdup
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#define PATH_SEP "/"
+#endif
+
+#define MAX_LINE_LEN 4096  // Maximum characters per line in a file
+
+// ============================================================================
+// DATA STRUCTURES
+// ============================================================================
+
+/*
+ * Match: Represents a single keyword match found in a file
+ * - file: Full path to the file where match was found
+ * - line: Line number (1-indexed) where keyword appears
+ */
+typedef struct {
+    char *file;
+    int line;
+} Match;
+
+/*
+ * MatchList: Dynamic array of Match items
+ * - items: Array of Match structures
+ * - size: Number of matches currently stored
+ * - capacity: Total allocated space (for efficient reallocation)
+ * 
+ * Each OpenMP thread maintains a local MatchList, then results are merged
+ * into a global MatchList (DFS result aggregation pattern)
+ */
+typedef struct {
+    Match *items;
+    size_t size;
+    size_t capacity;
+} MatchList;
+
+/*
+ * StringList: Dynamic array of file paths
+ * Similar to MatchList but stores strings (file paths)
+ * Used to store the list of files discovered in the folder
+ */
+typedef struct {
+    char **items;
+    size_t size;
+    size_t capacity;
+} StringList;
+
+// ============================================================================
+// HELPER FUNCTIONS - MatchList Management
+// ============================================================================
+
+/*
+ * init_match_list: Initialize an empty MatchList
+ * Called before first use to set list to empty state
+ */
+static void init_match_list(MatchList *list) {
+    list->items = NULL;
+    list->size = 0;
+    list->capacity = 0;
+}
+
+static void free_match_list(MatchList *list) {
+    if (!list) return;
+    // Free each stored filename string
+    for (size_t i = 0; i < list->size; i++) {
+        free(list->items[i].file);
+    }
+    // Free the array of Match items
+    free(list->items);
+    // Reset to empty state
+    list->items = NULL;
+    list->size = 0;
+    list->capacity = 0;
+}
+
+/*
+ * append_match: Add a new match to the list (like a dynamic array push)
+ * 
+ * How it works:
+ *   1. If list is full, double its capacity (efficient memory growth)
+ *   2. Add new match to the end
+ *   3. Increment size counter
+ *
+ * DFS Context: Each thread maintains a local MatchList to avoid
+ *              synchronization overhead. Results merged later.
+ */
+static int append_match(MatchList *list, const char *file, int line) {
+    // Check if we need more space
+    if (list->size == list->capacity) {
+        // Start with 16 items, then double capacity each time full
+        size_t new_capacity = list->capacity == 0 ? 16 : list->capacity * 2;
+        Match *new_items = (Match *)realloc(list->items, new_capacity * sizeof(Match));
+        if (!new_items) {
+            return 0;  // Memory allocation failed
+        }
+        list->items = new_items;
+        list->capacity = new_capacity;
+    }
+
+    // Store the match at the end
+    list->items[list->size].file = strdup(file);
+    if (!list->items[list->size].file) {
+        return 0;  // Memory allocation failed
+    }
+    list->items[list->size].line = line;
+    list->size++;
+    return 1;  // Success
+}
+
+/*
+ * merge_match_lists: Combine results from one MatchList into another
+ * 
+ * Used in OpenMP critical section to merge each thread's local results
+ * into the global result list (DFS result aggregation)
+ * 
+ * Parameters:
+ *   dest: destination list (gets results added to it)
+ *   src:  source list (to be merged)
+ */
+static int merge_match_lists(MatchList *dest, const MatchList *src) {
+    if (src->size == 0) {
+        return 1;  // Nothing to merge
+    }
+
+    // Ensure dest has enough space
+    if (dest->size + src->size > dest->capacity) {
+        size_t new_capacity = dest->capacity == 0 ? 16 : dest->capacity;
+        while (new_capacity < dest->size + src->size) {
+            new_capacity *= 2;
+        }
+        Match *new_items = (Match *)realloc(dest->items, new_capacity * sizeof(Match));
+        if (!new_items) {
+            return 0;
+        }
+        dest->items = new_items;
+        dest->capacity = new_capacity;
+    }
+
+    // Copy all items from src to dest
+    for (size_t i = 0; i < src->size; i++) {
+        dest->items[dest->size + i].file = strdup(src->items[i].file);
+        if (!dest->items[dest->size + i].file) {
+            return 0;
+        }
+        dest->items[dest->size + i].line = src->items[i].line;
+    }
+
+    dest->size += src->size;
+    return 1;
+}
+
+static void init_string_list(StringList *list) {
+    list->items = NULL;
+    list->size = 0;
+    list->capacity = 0;
+}
+
+/*
+ * free_string_list: Release all memory used by a StringList
+ * Frees all stored strings and the array itself
+ */
+static void free_string_list(StringList *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->size; i++) {
+        free(list->items[i]);
+    }
+    free(list->items);
+    list->items = NULL;
+    list->size = 0;
+    list->capacity = 0;
+}
+
+/*
+ * append_string: Add a new string (file path) to the list
+ * Similar to append_match but stores strings instead of Match structures
+ */
+static int append_string(StringList *list, const char *value) {
+    if (list->size == list->capacity) {
+        size_t new_capacity = list->capacity == 0 ? 16 : list->capacity * 2;
+        char **new_items = (char **)realloc(list->items, new_capacity * sizeof(char *));
+        if (!new_items) {
+            return 0;
+        }
+        list->items = new_items;
+        list->capacity = new_capacity;
+    }
+
+    list->items[list->size] = strdup(value);
+    if (!list->items[list->size]) {
+        return 0;
+    }
+    list->size++;
+    return 1;
+}
+
+// ============================================================================
+// FILE DISCOVERY - Platform Specific
+// ============================================================================
+// Two versions: one for Windows (using Windows API), one for Unix/Linux (using POSIX)
+
+#ifdef _WIN32
+/*
+ * collect_files (Windows version): Scan directory and collect all file paths
+ * 
+ * This function:
+ *   1. Opens the directory using Windows FindFirstFile API
+ *   2. Iterates through all entries
+ *   3. Skips directories (we only want regular files)
+ *   4. Builds full paths and adds to StringList
+ * 
+ * DFS Context: This is like the NameNode discovering all data node files
+ */
+static int collect_files(const char *directory, StringList *files) {
+    char pattern[MAX_PATH * 2];
+    WIN32_FIND_DATAA ffd;
+
+    if (snprintf(pattern, sizeof(pattern), "%s\\*", directory) >= (int)sizeof(pattern)) {
+        fprintf(stderr, "Directory path too long: %s\n", directory);
+        return 0;
+    }
+
+    HANDLE hFind = FindFirstFileA(pattern, &ffd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "Cannot open directory '%s' (error %lu).\n", directory, GetLastError());
+        return 0;
+    }
+
+    do {
+        if (strcmp(ffd.cFileName, ".") == 0 || strcmp(ffd.cFileName, "..") == 0) {
+            continue;
+        }
+
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+
+        char full_path[MAX_PATH * 2];
+        if (snprintf(full_path, sizeof(full_path), "%s\\%s", directory, ffd.cFileName) >= (int)sizeof(full_path)) {
+            fprintf(stderr, "Skipping long path: %s\\%s\n", directory, ffd.cFileName);
+            continue;
+        }
+
+        if (!append_string(files, full_path)) {
+            FindClose(hFind);
+            return 0;
+        }
+    } while (FindNextFileA(hFind, &ffd) != 0);
+
+    FindClose(hFind);
+    return 1;
+}
+#else
+/*
+ * collect_files (Unix/Linux version): Scan directory and collect all file paths
+ * 
+ * Same functionality as Windows version but using POSIX opendir/readdir APIs
+ */
+static int collect_files(const char *directory, StringList *files) {
+    DIR *dir = opendir(directory);
+    if (!dir) {
+        fprintf(stderr, "Cannot open directory '%s': %s\n", directory, strerror(errno));
+        return 0;
+    }
+
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        char full_path[4096];
+        if (snprintf(full_path, sizeof(full_path), "%s/%s", directory, entry->d_name) >= (int)sizeof(full_path)) {
+            fprintf(stderr, "Skipping long path: %s/%s\n", directory, entry->d_name);
+            continue;
+        }
+
+        struct stat st;
+        if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+
+        if (!append_string(files, full_path)) {
+            closedir(dir);
+            return 0;
+        }
+    }
+
+    closedir(dir);
+    return 1;
+}
+#endif
+
+/*
+ * search_file_for_keyword: Search a single file for a keyword
+ * 
+ * This function is called by each OpenMP thread on its assigned files.
+ * Each thread reads and searches its file independently (no locking needed).
+ * 
+ * How it works:
+ *   1. Open the file
+ *   2. Read line by line (up to MAX_LINE_LEN characters)
+ *   3. For each line, check if keyword appears using strstr()
+ *   4. If found, add a Match to the local list
+ *   5. Return the count of matches found
+ * 
+ * DFS Context: This is like a worker node processing its assigned file block
+ *              in parallel with other workers
+ */
+static size_t search_file_for_keyword(const char *file_path, const char *keyword, MatchList *matches) {
+    FILE *file = fopen(file_path, "r");
+    if (!file) {
+        fprintf(stderr, "Warning: Cannot read '%s': %s\n", file_path, strerror(errno));
+        return 0;
+    }
+
+    char line_buffer[MAX_LINE_LEN];
+    int line_number = 0;
+    size_t found_count = 0;
+
+    // Read file line by line
+    while (fgets(line_buffer, sizeof(line_buffer), file)) {
+        line_number++;
+        // Check if keyword appears in this line
+        if (strstr(line_buffer, keyword) != NULL) {
+            // Record the match
+            if (!append_match(matches, file_path, line_number)) {
+                fprintf(stderr, "Memory error while saving match for '%s'.\n", file_path);
+                fclose(file);
+                return found_count;
+            }
+            found_count++;
+        }
+    }
+
+    fclose(file);
+    return found_count;
+}
+
+/*
+ * compare_matches: Comparator for sorting matches
+ * Used by qsort() to order matches by:
+ *   1. File path (alphabetically)
+ *   2. Line number within file (numerically)
+ */
+static int compare_matches(const void *a, const void *b) {
+    const Match *ma = (const Match *)a;
+    const Match *mb = (const Match *)b;
+    int cmp = strcmp(ma->file, mb->file);
+    if (cmp != 0) return cmp;
+    return (ma->line - mb->line);
+}
+
+// ============================================================================
+// MAIN PROGRAM - Orchestrator
+// ============================================================================
+
+/*
+ * main: Program entry point and orchestrator
+ * 
+ * Flow:
+ *   1. Parse command-line arguments (folder, keyword, optional thread count)
+ *   2. Collect all files from the folder
+ *   3. Launch OpenMP parallel region where each thread searches files
+ *   4. Each thread:
+ *      - Maintains a local MatchList (no synchronization overhead)
+ *      - Loops through assigned files from the list
+ *   5. Merge all thread-local results into global result
+ *   6. Sort and display results
+ *   7. Show final report metrics
+ */
+int main(int argc, char **argv) {
+    // ========== ARGUMENT PARSING ==========
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "Usage: %s <folder_path> <keyword> [num_threads]\n", argv[0]);
+        return 1;
+    }
+
+    const char *folder_path = argv[1];
+    const char *keyword = argv[2];
+
+    if (strlen(keyword) == 0) {
+        fprintf(stderr, "Keyword must not be empty.\n");
+        return 1;
+    }
+
+    // Optional: Set number of OpenMP threads (defaults to system capability)
+    if (argc == 4) {
+        int threads = atoi(argv[3]);
+        if (threads <= 0) {
+            fprintf(stderr, "Invalid thread count: %s\n", argv[3]);
+            return 1;
+        }
+        omp_set_num_threads(threads);
+    }
+
+    // ========== PHASE 1: FILE DISCOVERY ==========
+    // This is like the NameNode gathering metadata about all files
+    StringList files;
+    init_string_list(&files);
+
+    if (!collect_files(folder_path, &files)) {
+        free_string_list(&files);
+        return 1;
+    }
+
+    if (files.size == 0) {
+        printf("No files found in folder: %s\n", folder_path);
+        free_string_list(&files);
+        return 0;
+    }
+
+    // ========== PHASE 2: PARALLEL KEYWORD SEARCH ==========
+    MatchList global_matches;
+    init_match_list(&global_matches);
+
+    int files_with_matches = 0;
+    int total_matches = 0;
+
+    /*
+     * OpenMP PARALLEL SECTION - Core DFS Simulation
+     * 
+     * #pragma omp parallel
+     *   - Creates a team of worker threads (one per core, or as configured)
+     *   - Each thread gets a copy of the code block below
+     *   - Threads run concurrently on different files
+     */
+#pragma omp parallel
+    {
+        // Each thread gets its own local MatchList (no synchronization needed!)
+        // This is efficient - no locking, no resource contention
+        MatchList local_matches;
+        init_match_list(&local_matches);
+        int local_files_with_matches = 0;
+        int local_total_matches = 0;
+
+        /*
+         * #pragma omp for schedule(dynamic)
+         *   - Distributes loop iterations across threads
+         *   - schedule(dynamic): Each thread gets chunks of work dynamically
+         *   - If thread finishes early, it gets more work from the queue
+         *   - Works well when files have varying sizes
+         */
+#pragma omp for schedule(dynamic)
+        for (int i = 0; i < (int)files.size; i++) {
+            // Each iteration (each file) is handled by one thread
+            // Multiple threads run this simultaneously on different files
+            size_t count = search_file_for_keyword(files.items[i], keyword, &local_matches);
+            if (count > 0) {
+                local_files_with_matches++;
+                local_total_matches += (int)count;
+            }
+        }
+
+        /*
+         * #pragma omp critical
+         *   - Only ONE thread executes this block at a time
+         *   - Prevents race conditions when merging results
+         *   - Other threads wait their turn
+         *   - This is the merge phase (DFS result aggregation)
+         */
+#pragma omp critical
+        {
+            // Thread-safe merge of local results into global results
+            files_with_matches += local_files_with_matches;
+            total_matches += local_total_matches;
+            if (!merge_match_lists(&global_matches, &local_matches)) {
+                fprintf(stderr, "Memory error while merging match lists.\n");
+            }
+        }
+
+        // Clean up thread-local data
+        free_match_list(&local_matches);
+    }  // End of #pragma omp parallel - all threads synchronize here
+
+    // ========== PHASE 3: RESULT PROCESSING & REPORTING ==========
+    // Sort matches by file and line number
+    qsort(global_matches.items, global_matches.size, sizeof(Match), compare_matches);
+
+    // Display results
+    if (global_matches.size == 0) {
+        printf("Keyword \"%s\" not found in scanned files.\n", keyword);
+    } else {
+        printf("Keyword \"%s\" found:\n", keyword);
+        for (size_t i = 0; i < global_matches.size; i++) {
+            printf("%s line %d\n", global_matches.items[i].file, global_matches.items[i].line);
+        }
+    }
+
+    // Final report - metrics showing DFS execution summary
+    printf("\nFinal Report\n");
+    printf("------------\n");
+    printf("Total files scanned: %zu\n", files.size);
+    printf("Files with matches : %d\n", files_with_matches);
+    printf("Total matches      : %d\n", total_matches);
+    printf("OpenMP threads used: %d\n", omp_get_max_threads());
+
+    // ========== CLEANUP ==========
+    free_match_list(&global_matches);
+    free_string_list(&files);
+    return 0;
+}

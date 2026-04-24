@@ -1,0 +1,6 @@
+This sample has multiple mentions.
+Hadoop appears once.
+Some extra lines for realistic scanning.
+DFS can represent distributed file system.
+Another mention of Hadoop appears here.
+Hadoop at end.

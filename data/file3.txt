@@ -1,0 +1,3 @@
+OpenMP in C uses pragma directives.
+Each thread can read one file.
+Hadoop style distributed processing is simulated here.
